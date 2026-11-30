@@ -50,6 +50,8 @@ class ConsoleLine:
 
 
 LineListener = Callable[[ConsoleLine], None]
+ProgressCallback = Callable[[int, int, int], Awaitable[None]]
+"""Async callback invoked during long waits: ``(elapsed_ms, total_ms, lines_captured)``."""
 
 
 @dataclass(slots=True)
@@ -161,6 +163,7 @@ class ConsoleHub:
 
     REAPER_INTERVAL_S: int = 30
     TOKEN_REFRESH_INTERVAL_S: int = 8 * 60
+    PROGRESS_INTERVAL_S: float = 5.0
 
     def __init__(self, settings: Settings, client: PterodactylClient) -> None:
         self._settings = settings
@@ -228,7 +231,12 @@ class ConsoleHub:
         return self._snapshot(session, options, warning)
 
     async def run_command(
-        self, server_id: str, command: str, options: RunCommandOptions
+        self,
+        server_id: str,
+        command: str,
+        options: RunCommandOptions,
+        *,
+        on_progress: ProgressCallback | None = None,
     ) -> RunCommandResult:
         session = await self._ensure_session(server_id)
         session.last_access = time.monotonic()
@@ -241,7 +249,11 @@ class ConsoleHub:
             await self._client.send_command(server_id, command)
 
         capture = await self._capture_with_listener(
-            session, options.wait_ms, expect_re, before_timer_start=send_command
+            session,
+            options.wait_ms,
+            expect_re,
+            before_timer_start=send_command,
+            on_progress=on_progress,
         )
 
         return RunCommandResult(
@@ -255,7 +267,13 @@ class ConsoleHub:
             warning=_expect_miss(expect_re, capture.matched, capture.waited_ms, capture.lines),
         )
 
-    async def wait_for_output(self, server_id: str, options: WaitOptions) -> WaitResult:
+    async def wait_for_output(
+        self,
+        server_id: str,
+        options: WaitOptions,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> WaitResult:
         session = await self._ensure_session(server_id)
         session.last_access = time.monotonic()
         await asyncio.wait_for(session.ready.wait(), timeout=options.ready_timeout_ms / 1000)
@@ -276,7 +294,9 @@ class ConsoleHub:
                             lines=historical,
                         )
 
-        capture = await self._capture_with_listener(session, options.wait_ms, expect_re)
+        capture = await self._capture_with_listener(
+            session, options.wait_ms, expect_re, on_progress=on_progress
+        )
 
         lines = [*historical, *capture.lines]
         return WaitResult(
@@ -505,19 +525,18 @@ class ConsoleHub:
         wait_ms: int,
         expect_re: re.Pattern[str] | None,
         before_timer_start: Callable[[], Awaitable[Any]] | None = None,
+        on_progress: ProgressCallback | None = None,
     ) -> _Capture:
-        loop = asyncio.get_running_loop()
         collected: list[ConsoleLine] = []
         matched = False
-        done: asyncio.Future[None] = loop.create_future()
+        done = asyncio.Event()
 
         def listener(entry: ConsoleLine) -> None:
             nonlocal matched
             collected.append(entry)
             if expect_re is not None and not matched and expect_re.search(entry.line):
                 matched = True
-                if not done.done():
-                    done.set_result(None)
+                done.set()
 
         session.line_listeners.add(listener)
         timer_start = time.monotonic()
@@ -527,8 +546,31 @@ class ConsoleHub:
                 # Reset so the elapsed window only counts the listening phase.
                 timer_start = time.monotonic()
 
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(done, timeout=wait_ms / 1000)
+            deadline = timer_start + (wait_ms / 1000)
+            interval_s = self.PROGRESS_INTERVAL_S
+            last_reported_ms = 0
+            while not done.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                step = remaining if on_progress is None else min(remaining, interval_s)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(done.wait(), timeout=step)
+                if done.is_set():
+                    break
+                session.last_access = time.monotonic()
+                if on_progress is not None:
+                    elapsed_ms = int((time.monotonic() - timer_start) * 1000)
+                    if last_reported_ms < elapsed_ms < wait_ms:
+                        last_reported_ms = elapsed_ms
+                        try:
+                            await on_progress(elapsed_ms, wait_ms, len(collected))
+                        except Exception as exc:
+                            log.debug(
+                                "console_progress_failed",
+                                server_id=session.server_id,
+                                error=str(exc),
+                            )
         finally:
             session.line_listeners.discard(listener)
             session.last_access = time.monotonic()

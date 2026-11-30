@@ -75,7 +75,7 @@ If `tail_console` returns an empty buffer or warning ("timed out"), the server m
 
 1. (Optional) `tail_console` with a small `limit` to make sure it's not in the middle of something (active backup, players doing important stuff).
 2. `power_action(server_id=X, signal="restart")` — returns `sent_at_ms`, keep it.
-3. `wait_console(server_id=X, wait_ms=60000, expect="Done \\(\\d", since_ms=<sent_at_ms>)` — blocks until the server logs its boot-complete line or until 60s. Passing `since_ms` bridges the tiny gap so no output is missed.
+3. `wait_console(server_id=X, wait_ms=45000, expect="Done \\(\\d", since_ms=<sent_at_ms>)` — blocks until the server logs its boot-complete line or until 45s (max per call, keeping each call within standard 60s MCP client timeouts). Passing `since_ms` bridges the tiny gap so no output is missed; if `matched=false` and the server is still booting, call `wait_console` again with `since_ms` from the last line's `ts`.
 4. Report state from the captured lines: `matched=true` → the server is back; `matched=false` (its `warning` gives the counts) with some lines → still booting, tell the user; empty `lines` → something is very wrong, check `get_resources` and `get_activity_log`.
 
 ### When asked "send /command to X"

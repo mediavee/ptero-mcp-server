@@ -7,12 +7,13 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
-from pydantic import Field
+from pydantic import AliasChoices, Field
 
 from ptero_mcp.client import PterodactylError
 from ptero_mcp.console_hub import (
+    ProgressCallback,
     RunCommandOptions,
     TailOptions,
     WaitOptions,
@@ -25,6 +26,10 @@ from ptero_mcp.tools._common import (
     map_panel_errors,
     ok,
 )
+
+# Keeps a single wait_console call (+ default 10s ready_timeout_ms) inside standard 60s
+# MCP client RPC timeouts even when the client does not reset timeouts on progress ticks.
+MAX_WAIT_MS = 45_000
 
 
 def register(mcp: FastMCP, ctx: ToolContext) -> None:
@@ -84,12 +89,19 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
         ] = None,
         expect: Annotated[
             str | None,
-            Field(description="Regex; return early on a match. `matched` is set only with this."),
+            Field(
+                validation_alias=AliasChoices("expect", "pattern"),
+                description=(
+                    "Regex to match against console lines (parameter name is `expect`); "
+                    "return early on a match. `matched` is set only with this."
+                ),
+            ),
         ] = None,
         ready_timeout_ms: Annotated[
             int | None,
             Field(ge=100, le=60_000, description="Max WS ready wait in ms. Default 10000."),
         ] = None,
+        mcp_ctx: Context | None = None,
     ) -> dict[str, Any]:
         try:
             result = await ctx.console_hub.run_command(
@@ -100,6 +112,7 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
                     expect=expect,
                     ready_timeout_ms=ready_timeout_ms or 10_000,
                 ),
+                on_progress=_make_progress_callback(mcp_ctx, server_id),
             )
         except PterodactylError as exc:
             if exc.status == 502:
@@ -158,8 +171,10 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
     @mcp.tool(
         name="wait_console",
         description=(
-            "Block until new output arrives, `wait_ms` elapses, or `expect` regex matches. "
-            "Use `since_ms` to include buffered history. Prefer over polling tail_console."
+            "Block until new output arrives, `wait_ms` elapses (max 45000), or the `expect` "
+            "regex matches. Emits MCP progress updates while waiting. "
+            "Use `since_ms` to include buffered history or chain longer waits across calls. "
+            "Prefer over polling tail_console."
         ),
         annotations=READ_ONLY,
     )
@@ -169,13 +184,22 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
             int | None,
             Field(
                 ge=0,
-                le=120_000,
-                description="Wait time in ms. Default 5000. Max 120000.",
+                le=MAX_WAIT_MS,
+                description=(
+                    f"Wait time in ms. Default 5000. Max {MAX_WAIT_MS} (keeps each call within "
+                    "standard 60s MCP client timeouts; call again with since_ms for longer waits)."
+                ),
             ),
         ] = None,
         expect: Annotated[
             str | None,
-            Field(description="Regex; return early on a match. `matched` is set only with this."),
+            Field(
+                validation_alias=AliasChoices("expect", "pattern"),
+                description=(
+                    "Regex to match against console lines (parameter name is `expect`); "
+                    "return early on a match. `matched` is set only with this."
+                ),
+            ),
         ] = None,
         since_ms: Annotated[
             int | None,
@@ -187,6 +211,7 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
             int | None,
             Field(ge=100, le=60_000, description="Max WS ready wait in ms. Default 10000."),
         ] = None,
+        mcp_ctx: Context | None = None,
     ) -> dict[str, Any]:
         try:
             result = await ctx.console_hub.wait_for_output(
@@ -197,6 +222,7 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
                     since_ms=since_ms,
                     ready_timeout_ms=ready_timeout_ms or 10_000,
                 ),
+                on_progress=_make_progress_callback(mcp_ctx, server_id),
             )
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
@@ -230,6 +256,27 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
     )
     async def list_console_sessions() -> dict[str, Any]:
         return {"sessions": [asdict(s) for s in ctx.console_hub.list_sessions()]}
+
+
+def _make_progress_callback(
+    mcp_ctx: Context | None,
+    server_id: str,
+) -> ProgressCallback | None:
+    if mcp_ctx is None:
+        return None
+
+    async def on_progress(elapsed_ms: int, total_ms: int, lines_captured: int) -> None:
+        await mcp_ctx.report_progress(
+            progress=elapsed_ms,
+            total=total_ms,
+            message=(
+                f"Waiting for console output on {server_id} "
+                f"({elapsed_ms / 1000:.1f}s / {total_ms / 1000:.1f}s, "
+                f"{lines_captured} lines captured)"
+            ),
+        )
+
+    return on_progress
 
 
 def _result_to_dict(result: Any) -> dict[str, Any]:
