@@ -397,6 +397,24 @@ async def test_replayed_backlog_misses_since_ms_and_disconnect_clears_ready(
     assert not session.ready.is_set()
 
 
+async def test_token_refresh_auth_does_not_replay_the_dump() -> None:
+    hub = ConsoleHub(_settings(), cast(PterodactylClient, _Creds(WINGS)))
+    session = _Session(
+        server_id=SERVER,
+        panel_url="https://panel.example",
+        api_key="key",
+        buffer=deque(maxlen=100),
+    )
+    session.server_state = "running"
+    session.ready.set()
+    socket = _Socket()
+
+    await hub._open_live(session, cast(Any, socket))
+
+    assert socket.sent == []
+    assert session.ready.is_set()
+
+
 async def test_socket_on_another_host_is_the_wings_url() -> None:
     """The node FQDN is not the panel host; a matching Wings path is accepted."""
     # Imported lazily so a missing helper fails this test rather than collection.

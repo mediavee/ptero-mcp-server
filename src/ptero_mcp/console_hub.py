@@ -445,14 +445,15 @@ class ConsoleHub:
         ends, so a waiter cannot treat the previous boot as the current one.
         A later auth (token refresh) must not clear ``ready``.
         """
-        already_ready = session.ready.is_set()
+        if session.ready.is_set():
+            # A token refresh: replaying the dump again would mark live lines as replay.
+            return
         await self._read_burst(session, ws, self.AUTH_BURST_S, replay=False)
         # Wings ignores `send logs` unless the environment is running.
         if session.server_state == "running":
             await ws.send(json.dumps({"event": "send logs", "args": [None]}))
             await self._drain_replay(session, ws)
-        if not already_ready:
-            session.ready.set()
+        session.ready.set()
 
     async def _drain_replay(self, session: _Session, ws: ClientConnection) -> None:
         timeout = self.REPLAY_FIRST_S
