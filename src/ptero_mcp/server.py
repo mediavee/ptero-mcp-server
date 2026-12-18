@@ -20,13 +20,13 @@ from ptero_mcp import __version__
 from ptero_mcp.auth import bearer_auth
 from ptero_mcp.client import (
     PterodactylClient,
-    current_api_key,
-    current_panel_url,
+    use_credentials,
 )
 from ptero_mcp.config import Settings, load_settings
 from ptero_mcp.console_hub import ConsoleHub
 from ptero_mcp.context import ToolContext
 from ptero_mcp.logging import configure_logging, get_logger
+from ptero_mcp.tenants import Tenant, current_servers, load_tenants, token_digest
 from ptero_mcp.tools import register_all
 from ptero_mcp.urls import normalise_panel_origin
 
@@ -67,6 +67,7 @@ def build_asgi_app(settings: Settings) -> Starlette:
     """Build the full ASGI app: FastMCP + bearer auth + console hub lifespan."""
 
     mcp, console_hub, client = build_mcp(settings)
+    tenants = load_tenants(settings.tenants_file) if settings.tenants_file else {}
 
     # FastMCP 3.x returns a fully-formed Starlette app rooted at ``path``.
     # We wrap it in a parent Starlette so we can:
@@ -86,7 +87,7 @@ def build_asgi_app(settings: Settings) -> Starlette:
                 version=__version__,
                 buffer_size=settings.console_buffer_size,
                 idle_ttl_s=settings.console_idle_ttl,
-                credentials_source="per_request_headers",
+                tenants=len(tenants),
             )
             try:
                 yield
@@ -98,21 +99,32 @@ def build_asgi_app(settings: Settings) -> Starlette:
     expected_token = settings.mcp_auth_token.get_secret_value()
     return Starlette(
         routes=[Mount("/", app=mcp_app)],
-        middleware=[Middleware(_AuthMiddleware, expected_token=expected_token)],
+        middleware=[Middleware(_AuthMiddleware, expected_token=expected_token, tenants=tenants)],
         lifespan=lifespan,
     )
 
 
 class _AuthMiddleware(BaseHTTPMiddleware):
-    """Bearer-token + per-request panel/key gate. Skipped on /healthz."""
+    """Tenant bearer, else shared bearer + per-request panel/key headers. Skipped on /healthz."""
 
-    def __init__(self, app: ASGIApp, expected_token: str) -> None:
+    def __init__(self, app: ASGIApp, expected_token: str, tenants: dict[str, Tenant]) -> None:
         super().__init__(app)
         self._guard = bearer_auth(expected_token)
+        self._tenants = tenants
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         if request.url.path == "/healthz":
             return await call_next(request)
+
+        tenant = self._tenant(request)
+        if tenant is not None:
+            # The tenant's panel and key replace any X-Pterodactyl-* header the client sends.
+            servers_token = current_servers.set(tenant.servers)
+            try:
+                with use_credentials(tenant.panel_url, tenant.api_key):
+                    return await call_next(request)
+            finally:
+                current_servers.reset(servers_token)
 
         async def with_credentials(req: Request) -> Response:
             raw_panel_url = req.headers.get("x-pterodactyl-url", "").strip()
@@ -123,15 +135,18 @@ class _AuthMiddleware(BaseHTTPMiddleware):
                 panel_url = normalise_panel_origin(raw_panel_url)
             except ValueError:
                 return _bad_panel_url_response()
-            url_token = current_panel_url.set(panel_url)
-            key_token = current_api_key.set(api_key)
-            try:
+            with use_credentials(panel_url, api_key):
                 return await call_next(req)
-            finally:
-                current_api_key.reset(key_token)
-                current_panel_url.reset(url_token)
 
         return await self._guard(request, with_credentials)
+
+    def _tenant(self, request: Request) -> Tenant | None:
+        if not self._tenants:
+            return None
+        header = request.headers.get("authorization", "")
+        if not header.lower().startswith("bearer "):
+            return None
+        return self._tenants.get(token_digest(header[7:].strip()))
 
 
 def _missing_creds_response() -> JSONResponse:

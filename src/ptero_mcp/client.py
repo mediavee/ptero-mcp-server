@@ -23,6 +23,7 @@ from ptero_mcp.ids import (
     require_server_id,
 )
 from ptero_mcp.logging import get_logger
+from ptero_mcp.tenants import check_server, current_servers
 from ptero_mcp.urls import normalise_panel_origin, redact_url
 
 log = get_logger(__name__)
@@ -63,6 +64,7 @@ def use_credentials(panel_url: str, api_key: str) -> Iterator[None]:
 
 def _server_path(server_id: str, *segments: str) -> str:
     require_server_id(server_id)
+    check_server(server_id)
     return "/servers/" + "/".join((server_id, *segments))
 
 
@@ -74,6 +76,13 @@ def _backup_path(server_id: str, backup_uuid: str, *segments: str) -> str:
 def _database_path(server_id: str, database_id: str, *segments: str) -> str:
     require_database_id(database_id)
     return _server_path(server_id, "databases", database_id, *segments)
+
+
+def _total(listed: Any) -> int | None:
+    try:
+        return int(listed["meta"]["pagination"]["total"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 class PterodactylError(Exception):
@@ -227,7 +236,17 @@ class PterodactylClient:
     # ─────────────────────────────── servers ───────────────────────────────
 
     async def list_servers(self, page: int | None = None, per_page: int | None = None) -> Any:
-        return await self._request("GET", "", query={"page": page, "per_page": per_page})
+        allowed = current_servers.get()
+        if allowed is not None:
+            data = [await self.get_server(sid) for sid in sorted(allowed)]
+            return {"object": "list", "data": data}
+        query: dict[str, Any] = {"page": page, "per_page": per_page}
+        listed = await self._request("GET", "", query=query)
+        if _total(listed) == 0:
+            # Some panels list only owned servers unless asked for type=admin, which
+            # leaves a subuser with an empty list; stock Pterodactyl answers it empty.
+            listed = await self._request("GET", "", query={**query, "type": "admin"})
+        return listed
 
     async def get_server(self, server_id: str) -> Any:
         return await self._request("GET", _server_path(server_id))
