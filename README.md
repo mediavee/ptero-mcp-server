@@ -17,7 +17,6 @@ Methodology and composition patterns for the assistant live in [`SKILL.md`](./SK
 - **Schedules + tasks**: full CRUD plus manual execution.
 - **Activity log** with actor relationships ("who restarted X at 14:32?").
 - Multi-tenant: per-request credentials via headers, bearer-gated, isolated per operator.
-- Tenant mode: a bearer bound server-side to one panel key and a closed list of servers.
 - Structured logging, `/healthz`, Docker-ready.
 
 ## Quick start
@@ -78,25 +77,6 @@ For Claude Desktop or other JSON-config clients:
 
 A single instance serves any number of panels and operator keys. The server holds **no panel URL and no API key** — every `/mcp` request must carry `X-Pterodactyl-Url` and `X-Pterodactyl-Key` (plus the shared `Authorization: Bearer`). `X-Pterodactyl-Url` is an `http` or `https` origin (scheme, host, optional port). A path other than a trailing slash, a query, a fragment, or userinfo is rejected with HTTP 400. Console buffers are isolated per `(panel_url, api_key, server_id)` triple, so two operators never see each other's buffer — enforced via `ContextVar`s set by the auth middleware. Requests missing either header are rejected with HTTP 400.
 
-## Tenant mode
-
-Header mode trusts the client with the panel key, and the key reaches every server its account reaches. Tenant
-mode keeps the key in this server and limits a client to named servers: set `TENANTS_FILE` to a TOML file such as
-
-```toml
-[tenants.minegens]
-token_sha256 = "<sha256 hex of the tenant's bearer>"   # printf %s "$TOKEN" | sha256sum
-panel_url = "https://panel.example.com"
-key_env = "PANEL_KEY_PARTNERS"                          # environment variable holding the Client API key
-servers = ["563595b5", "694ec343"]
-```
-
-A request whose bearer matches a tenant runs on that tenant's panel and key; its `X-Pterodactyl-*` headers are
-ignored. Any tool call naming another server is refused before a panel call, `list_servers` returns the tenant's
-servers, and `list_console_sessions` shows only theirs. Other bearers fall back to header mode with
-`MCP_AUTH_TOKEN`. The file holds no secret; a tenant with a bad digest, an empty key variable, no server or a
-malformed id stops the start.
-
 ## Tools
 
 Grouped by domain. See [`SKILL.md`](./SKILL.md) for composition patterns and methodology.
@@ -105,7 +85,7 @@ Grouped by domain. See [`SKILL.md`](./SKILL.md) for composition patterns and met
 
 | Tool | Description |
 |---|---|
-| `list_servers` | Paginated list of servers on the panel; a tenant gets exactly its servers |
+| `list_servers` | Paginated list of servers on the panel |
 | `get_server` | Full server descriptor (limits, docker image, startup) |
 | `get_resources` | Point-in-time CPU / RAM / disk / network / uptime |
 
@@ -160,7 +140,6 @@ Every tool result is a JSON object carrying `panel` (see `PANEL_LABEL`). A tool 
 | `CONSOLE_BUFFER_SIZE` | no | `5000` | Rolling buffer size per session. Bump on chatty servers |
 | `CONSOLE_IDLE_TTL` | no | `600` | Seconds of inactivity before an unpinned session is closed |
 | `PANEL_LABEL` | no | panel host | Name of the panel this instance acts on (`prod`, `dev`, ...). Echoed as `panel` in every tool result and as a `[panel …]` prefix on tool errors, so an assistant wired to several instances cannot mistake one for another. Set it only when the instance serves a single panel |
-| `TENANTS_FILE` | no | — | TOML file of tenants (see Tenant mode); each `key_env` it names must be set |
 | `LOG_LEVEL` | no | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
 | `LOG_JSON` | no | `false` | Emit logs as JSON (recommended in production) |
 
