@@ -30,7 +30,6 @@ from ptero_mcp.client import (
 )
 from ptero_mcp.config import Settings
 from ptero_mcp.logging import get_logger
-from ptero_mcp.tenants import current_servers
 from ptero_mcp.urls import normalise_panel_origin, panel_host, redact_url, wings_socket_url
 
 log = get_logger(__name__)
@@ -328,7 +327,6 @@ class ConsoleHub:
             panel_url, api_key = self._current_creds()
         except MissingCredentialsError:
             return []
-        allowed = current_servers.get()
         now = time.monotonic()
         return [
             SessionInfo(
@@ -339,7 +337,7 @@ class ConsoleHub:
                 last_access_ago_sec=int(now - s.last_access),
             )
             for (p, k, _), s in self._sessions.items()
-            if p == panel_url and k == api_key and (allowed is None or s.server_id in allowed)
+            if p == panel_url and k == api_key
         ]
 
     # ─────────────────────────────── internals ───────────────────────────────

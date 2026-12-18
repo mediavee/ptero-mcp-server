@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -49,12 +47,6 @@ class Settings(BaseSettings):
         None,
         description="Name for the panel this instance acts on (e.g. prod, dev), echoed in every "
         "tool result. Unset: the panel host.",
-    )
-
-    tenants_file: Path | None = Field(
-        None,
-        description="TOML file of tenants: a bearer bound to one panel, key and server list "
-        "(see README). Unset: header mode only.",
     )
 
     log_level: str = Field("INFO", description="Logger level (DEBUG, INFO, WARNING, ERROR).")

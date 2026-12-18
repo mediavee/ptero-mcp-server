@@ -24,7 +24,7 @@ If the user is debugging Minecraft from a node-side perspective (filesystem, plu
 ## Tool inventory
 
 ### Discovery & state
-- `list_servers` — paginated list (under a tenant, exactly its servers). Use first if you don't know the server identifier.
+- `list_servers` — paginated list. Use first if you don't know the server identifier.
 - `get_server` — full descriptor (limits, status, docker image, startup).
 - `get_resources` — point-in-time CPU/RAM/disk/network/uptime + state.
 

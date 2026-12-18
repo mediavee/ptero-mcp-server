@@ -23,7 +23,6 @@ from ptero_mcp.ids import (
     require_server_id,
 )
 from ptero_mcp.logging import get_logger
-from ptero_mcp.tenants import check_server, current_servers
 from ptero_mcp.urls import normalise_panel_origin, redact_url
 
 log = get_logger(__name__)
@@ -64,7 +63,6 @@ def use_credentials(panel_url: str, api_key: str) -> Iterator[None]:
 
 def _server_path(server_id: str, *segments: str) -> str:
     require_server_id(server_id)
-    check_server(server_id)
     return "/servers/" + "/".join((server_id, *segments))
 
 
@@ -236,10 +234,6 @@ class PterodactylClient:
     # ─────────────────────────────── servers ───────────────────────────────
 
     async def list_servers(self, page: int | None = None, per_page: int | None = None) -> Any:
-        allowed = current_servers.get()
-        if allowed is not None:
-            data = [await self.get_server(sid) for sid in sorted(allowed)]
-            return {"object": "list", "data": data}
         query: dict[str, Any] = {"page": page, "per_page": per_page}
         listed = await self._request("GET", "", query=query)
         if _total(listed) == 0:
