@@ -5,6 +5,8 @@ from __future__ import annotations
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from ptero_mcp.urls import normalise_panel_origin
+
 
 class Settings(BaseSettings):
     """Server settings.
@@ -35,6 +37,18 @@ class Settings(BaseSettings):
             raise ValueError("MCP_AUTH_TOKEN must not be empty")
         return value
 
+    allowed_panels: str = Field(
+        "",
+        description="Comma-separated panel origins this instance may call. Empty: any origin.",
+    )
+
+    @field_validator("allowed_panels", mode="after")
+    @classmethod
+    def _reject_bad_origin(cls, value: str) -> str:
+        for origin in filter(None, map(str.strip, value.split(","))):
+            normalise_panel_origin(origin)
+        return value
+
     http_host: str = Field("0.0.0.0", description="HTTP bind host.")
     http_port: int = Field(3000, ge=1, le=65535, description="HTTP bind port.")
 
@@ -51,6 +65,13 @@ class Settings(BaseSettings):
 
     log_level: str = Field("INFO", description="Logger level (DEBUG, INFO, WARNING, ERROR).")
     log_json: bool = Field(False, description="Emit logs as JSON.")
+
+    @property
+    def allowed_panel_origins(self) -> frozenset[str]:
+        return frozenset(
+            normalise_panel_origin(origin)
+            for origin in filter(None, map(str.strip, self.allowed_panels.split(",")))
+        )
 
     @property
     def console_idle_ttl_ms(self) -> int:

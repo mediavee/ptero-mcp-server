@@ -136,6 +136,36 @@ async def test_middleware_rejects_a_path_and_does_not_echo_it() -> None:
     assert "169.254.169.254" not in resp.text
 
 
+@pytest.mark.parametrize(
+    ("panel", "blocked"),
+    [
+        ("https://panel.example/", False),
+        ("https://panel.example.evil.test", True),
+        ("http://panel.example", True),
+        ("https://panel.example:8443", True),
+    ],
+)
+async def test_allow_list_refuses_every_other_origin(panel: str, blocked: bool) -> None:
+    app = build_asgi_app(
+        _settings().model_copy(
+            update={"allowed_panels": "https://other.example, https://panel.example"}
+        )
+    )
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http,
+    ):
+        resp = await http.post(
+            "/mcp",
+            headers={
+                "Authorization": f"Bearer {TOKEN}",
+                "X-Pterodactyl-Url": panel,
+                "X-Pterodactyl-Key": "key",
+            },
+        )
+    assert (resp.status_code == 403) is blocked
+
+
 # ── identifiers ─────────────────────────────────────────────────────────────
 
 
