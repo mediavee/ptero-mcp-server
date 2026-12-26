@@ -135,6 +135,7 @@ Every tool result is a JSON object carrying `panel` (see `PANEL_LABEL`). A tool 
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `MCP_AUTH_TOKEN` | yes | — | Bearer token required on every request. Empty or whitespace is refused at startup. Generate with `openssl rand -hex 32` |
+| `ALLOWED_PANELS` | no | any | Comma-separated panel origins the instance may call; another one gets 403. Unset, whoever holds the bearer can make the server send requests to any host |
 | `HTTP_HOST` | no | `0.0.0.0` | Bind host |
 | `HTTP_PORT` | no | `3000` | Bind port |
 | `CONSOLE_BUFFER_SIZE` | no | `5000` | Rolling buffer size per session. Bump on chatty servers |

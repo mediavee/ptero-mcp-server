@@ -98,7 +98,13 @@ def build_asgi_app(settings: Settings) -> Starlette:
     expected_token = settings.mcp_auth_token.get_secret_value()
     return Starlette(
         routes=[Mount("/", app=mcp_app)],
-        middleware=[Middleware(_AuthMiddleware, expected_token=expected_token)],
+        middleware=[
+            Middleware(
+                _AuthMiddleware,
+                expected_token=expected_token,
+                allowed_panels=settings.allowed_panel_origins,
+            )
+        ],
         lifespan=lifespan,
     )
 
@@ -106,9 +112,10 @@ def build_asgi_app(settings: Settings) -> Starlette:
 class _AuthMiddleware(BaseHTTPMiddleware):
     """Bearer-token + per-request panel/key gate. Skipped on /healthz."""
 
-    def __init__(self, app: ASGIApp, expected_token: str) -> None:
+    def __init__(self, app: ASGIApp, expected_token: str, allowed_panels: frozenset[str]) -> None:
         super().__init__(app)
         self._guard = bearer_auth(expected_token)
+        self._allowed_panels = allowed_panels
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         if request.url.path == "/healthz":
@@ -123,6 +130,8 @@ class _AuthMiddleware(BaseHTTPMiddleware):
                 panel_url = normalise_panel_origin(raw_panel_url)
             except ValueError:
                 return _bad_panel_url_response()
+            if self._allowed_panels and panel_url not in self._allowed_panels:
+                return _panel_not_allowed_response()
             url_token = current_panel_url.set(panel_url)
             key_token = current_api_key.set(api_key)
             try:
@@ -166,6 +175,20 @@ def _bad_panel_url_response() -> JSONResponse:
             "id": None,
         },
         status_code=400,
+    )
+
+
+def _panel_not_allowed_response() -> JSONResponse:
+    return JSONResponse(
+        {
+            "jsonrpc": "2.0",
+            "error": {
+                "code": -32602,
+                "message": "This server does not serve the panel named in X-Pterodactyl-Url.",
+            },
+            "id": None,
+        },
+        status_code=403,
     )
 
 
