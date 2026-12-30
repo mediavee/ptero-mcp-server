@@ -1,4 +1,4 @@
-"""What a server's startup may reveal: kept for operators, never given to a read-only connection."""
+"""What the panel's answers may reveal: kept for operators, never given to a read-only connection."""
 
 from __future__ import annotations
 
@@ -85,22 +85,77 @@ def _server(identifier: str, *, reads_startup: bool = True) -> dict[str, Any]:
 SERVERS = [_server("aaaaaaaa"), _server("bbbbbbbb"), _server("cccccccc", reads_startup=False)]
 
 
+def _event(name: str, properties: dict[str, Any], *, system: bool = False) -> dict[str, Any]:
+    """An entry as the panel's ActivityLogResource writes it (2.0.0), with made-up values."""
+    actor = {
+        "object": "user",
+        "attributes": {
+            "uuid": "00000000-0000-4000-8000-000000000001",
+            "identifier": "00000000",
+            "username": "casual",
+            "email": f"{SECRET}@example.com",
+            "image": f"https://avatars.example/{SECRET}",
+            "avatar": None,
+            "2fa_enabled": False,
+            "created_at": "2026-01-01T00:00:00+00:00",
+        },
+    }
+    return {
+        "object": "activity_log",
+        "attributes": {
+            "id": f"hash-of-{name}",
+            "batch": None,
+            "event": name,
+            "is_api": True,
+            "ip": f"192.0.2.10-{SECRET}",
+            "description": f"free text {SECRET}",
+            "properties": properties,
+            "has_additional_metadata": True,
+            "timestamp": "2026-12-30T12:00:00+00:00",
+            "a_later_field": SECRET,
+            "relationships": {
+                "actor": {"object": "null_resource", "attributes": None} if system else actor
+            },
+        },
+    }
+
+
+EVENTS = [
+    _event(
+        "server:startup.edit",
+        {"variable": "DB_PASSWORD", "old": f"{SECRET}-old", "new": f"{SECRET}-new"},
+    ),
+    _event("server:console.command", {"command": f"login {SECRET}"}),
+    _event("server:file.pull", {"directory": "/", "url": f"https://x.example/?token={SECRET}"}),
+    _event("auth:fail", {"username": SECRET, "useragent": SECRET, "ip": "[hidden]"}, system=True),
+    _event("server:sftp.write", {"files": [SECRET], "count": 1, "session": {"token": SECRET}}),
+    _event("server:power.start", {}, system=True),
+]
+
+
 def _panel(request: httpx.Request) -> httpx.Response:
     path = request.url.path.removeprefix("/api/client").strip("/")
+    if path.endswith("/activity"):
+        assert request.url.params["include"] == "actor"
+        return _page(request, EVENTS)
     if path:
         name = path.removeprefix("servers/")
         return httpx.Response(
             200, json=next(s for s in SERVERS if s["attributes"]["identifier"] == name)
         )
+    return _page(request, SERVERS)
+
+
+def _page(request: httpx.Request, items: list[dict[str, Any]]) -> httpx.Response:
     page = int(request.url.params.get("page", 1))
     size = int(request.url.params.get("per_page", 50))
-    data = SERVERS[(page - 1) * size : page * size]
+    data = items[(page - 1) * size : page * size]
     pagination = {
-        "total": len(SERVERS),
+        "total": len(items),
         "count": len(data),
         "per_page": size,
         "current_page": page,
-        "total_pages": -(-len(SERVERS) // size),
+        "total_pages": -(-len(items) // size),
         "links": {},
     }
     return httpx.Response(
@@ -165,3 +220,30 @@ async def test_a_bot_still_gets_the_whole_answer() -> None:
     assert one["attributes"] == SERVERS[0]["attributes"]
     page, _ = await _call(bot, "list_servers", page=1, per_page=2)
     assert page["data"] == SERVERS[:2]
+
+
+@pytest.mark.parametrize("page", [None, 1, 2, 3])
+async def test_a_person_gets_events_without_their_detail(page: int | None) -> None:
+    arguments = {"page": page, "per_page": 2} if page else {}
+    answer, received = await _call(_person(), "get_activity_log", server_id="aaaaaaaa", **arguments)
+    for word in (SECRET, "DB_PASSWORD", "properties", "192.0.2.10", "2fa", "email", "useragent"):
+        assert word not in received
+    shown = EVENTS if page is None else EVENTS[(page - 1) * 2 : page * 2]
+    assert [e["attributes"]["event"] for e in answer["data"]] == [
+        e["attributes"]["event"] for e in shown
+    ]
+    for entry, original in zip(answer["data"], shown, strict=True):
+        attributes = entry["attributes"]
+        assert attributes["timestamp"] == original["attributes"]["timestamp"]
+        assert attributes["id"] == original["attributes"]["id"]
+        actor = attributes["relationships"]["actor"]
+        system = original["attributes"]["relationships"]["actor"]["attributes"] is None
+        assert actor["attributes"] == (None if system else {"username": "casual"})
+    assert answer["meta"]["pagination"]["total"] == len(EVENTS)
+    assert answer["meta"]["pagination"]["current_page"] == (page or 1)
+
+
+async def test_a_bot_still_gets_the_whole_log() -> None:
+    bot = Settings.model_validate({"mcp_auth_token": "t"})
+    answer, _ = await _call(bot, "get_activity_log", server_id="aaaaaaaa")
+    assert answer["data"] == EVENTS

@@ -129,7 +129,7 @@ Pterodactyl responses follow the JSON:API "fractal" envelope:
 
 Look at `attributes` for the actual fields. Single-item responses use `{ "object": "...", "attributes": { ... } }`.
 
-For `get_activity_log`, each entry embeds the acting user under `attributes.relationships.actor.attributes` (username, email, uuid, admin flag). If `relationships.actor` is `null`, the event was triggered by the system (a schedule firing, an automation, the Wings daemon) rather than a human. This is how you answer "who restarted the server at 14:32?".
+For `get_activity_log`, each entry embeds the acting user under `attributes.relationships.actor.attributes` (username, email, uuid, admin flag; only the username on a read-only connection, which also leaves out `properties`). If `relationships.actor` is `null`, the event was triggered by the system (a schedule firing, an automation, the Wings daemon) rather than a human. This is how you answer "who restarted the server at 14:32?".
 
 `tail_console` is **not** wrapped — it returns a flat object directly:
 
