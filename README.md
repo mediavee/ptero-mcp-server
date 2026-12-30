@@ -77,6 +77,19 @@ For Claude Desktop or other JSON-config clients:
 
 A single instance serves any number of panels and operator keys. The server holds **no panel URL and no API key** — every `/mcp` request must carry `X-Pterodactyl-Url` and `X-Pterodactyl-Key` (plus the shared `Authorization: Bearer`). `X-Pterodactyl-Url` is an `http` or `https` origin (scheme, host, optional port). A path other than a trailing slash, a query, a fragment, or userinfo is rejected with HTTP 400. Console buffers are isolated per `(panel_url, api_key, server_id)` triple, so two operators never see each other's buffer — enforced via `ContextVar`s set by the auth middleware. Requests missing either header are rejected with HTTP 400.
 
+## People signing in with their own identity
+
+With `TOKEN_EXCHANGE_URL`, nobody holds a panel key. Each request carries the person's own token, issued by an identity provider that the
+panel trusts. The server hands it to that panel endpoint ([RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange, `id_token` as
+the subject token) and acts with the short-lived API key it gets back: the panel stays the only judge of what the person may do, and its
+activity log names them. `MCP_AUTH_TOKEN` and the `X-Pterodactyl-*` headers do not apply, and the instance serves that panel only.
+
+- A refused token gets HTTP 401, a panel that does not answer gets 503. An accepted token is asked again after 60 seconds.
+- A console session closes as soon as the panel refuses its key, even when it was pinned.
+- `READ_ONLY=true` leaves out every tool that changes something, whatever the person may do on the panel.
+
+A stock Pterodactyl panel has no such endpoint: at Mediavee, a panel extension provides it.
+
 ## Tools
 
 Grouped by domain. See [`SKILL.md`](./SKILL.md) for composition patterns and methodology.
@@ -134,8 +147,10 @@ Every tool result is a JSON object carrying `panel` (see `PANEL_LABEL`). A tool 
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `MCP_AUTH_TOKEN` | yes | — | Bearer token required on every request. Empty or whitespace is refused at startup. Generate with `openssl rand -hex 32` |
+| `MCP_AUTH_TOKEN` | this or `TOKEN_EXCHANGE_URL` | — | Bearer token required on every request. Empty or whitespace is refused at startup. Generate with `openssl rand -hex 32` |
 | `ALLOWED_PANELS` | no | any | Comma-separated panel origins the instance may call; another one gets 403. Unset, whoever holds the bearer can make the server send requests to any host |
+| `TOKEN_EXCHANGE_URL` | this or `MCP_AUTH_TOKEN` | — | Panel endpoint that exchanges a person's token for their API key; see [above](#people-signing-in-with-their-own-identity) |
+| `READ_ONLY` | no | `false` | Serve only the tools that change nothing |
 | `HTTP_HOST` | no | `0.0.0.0` | Bind host |
 | `HTTP_PORT` | no | `3000` | Bind port |
 | `CONSOLE_BUFFER_SIZE` | no | `5000` | Rolling buffer size per session. Bump on chatty servers |

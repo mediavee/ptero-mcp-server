@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from pydantic import Field, SecretStr, field_validator
+from typing import Self
+from urllib.parse import urlsplit
+
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ptero_mcp.urls import normalise_panel_origin
@@ -18,7 +21,8 @@ class Settings(BaseSettings):
     per-request via the ``X-Pterodactyl-Url`` and ``X-Pterodactyl-Key``
     HTTP headers so a single instance can serve any number of panels and
     operators with strict isolation (one console buffer per
-    panel + key + server triple).
+    panel + key + server triple). With ``TOKEN_EXCHANGE_URL``, they come
+    from the exchange of the person's own token instead.
     """
 
     model_config = SettingsConfigDict(
@@ -28,14 +32,28 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    mcp_auth_token: SecretStr = Field(..., description="Bearer token for HTTP clients.")
+    mcp_auth_token: SecretStr | None = Field(None, description="Bearer token for HTTP clients.")
+    token_exchange_url: str = Field(
+        "",
+        description="Panel endpoint that exchanges a person's token for their API key (RFC 8693). "
+        "Set, it replaces MCP_AUTH_TOKEN and the X-Pterodactyl-* headers.",
+    )
+    read_only: bool = Field(False, description="Serve only the tools that change nothing.")
 
     @field_validator("mcp_auth_token", mode="after")
     @classmethod
-    def _reject_blank_token(cls, value: SecretStr) -> SecretStr:
-        if value.get_secret_value().strip() == "":
+    def _reject_blank_token(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and value.get_secret_value().strip() == "":
             raise ValueError("MCP_AUTH_TOKEN must not be empty")
         return value
+
+    @model_validator(mode="after")
+    def _one_way_in(self) -> Self:
+        if (self.mcp_auth_token is None) == (self.token_exchange_url == ""):
+            raise ValueError("set either MCP_AUTH_TOKEN or TOKEN_EXCHANGE_URL")
+        if self.token_exchange_url:
+            normalise_panel_origin(self.exchange_panel)
+        return self
 
     allowed_panels: str = Field(
         "",
@@ -65,6 +83,11 @@ class Settings(BaseSettings):
 
     log_level: str = Field("INFO", description="Logger level (DEBUG, INFO, WARNING, ERROR).")
     log_json: bool = Field(False, description="Emit logs as JSON.")
+
+    @property
+    def exchange_panel(self) -> str:
+        parsed = urlsplit(self.token_exchange_url)
+        return f"{parsed.scheme}://{parsed.netloc}"
 
     @property
     def allowed_panel_origins(self) -> frozenset[str]:

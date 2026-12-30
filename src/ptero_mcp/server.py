@@ -17,15 +17,17 @@ from starlette.routing import Mount
 from starlette.types import ASGIApp
 
 from ptero_mcp import __version__
-from ptero_mcp.auth import bearer_auth
+from ptero_mcp.auth import bearer_auth, bearer_token, unauthorized
 from ptero_mcp.client import (
     PterodactylClient,
     current_api_key,
     current_panel_url,
+    use_credentials,
 )
 from ptero_mcp.config import Settings, load_settings
 from ptero_mcp.console_hub import ConsoleHub
 from ptero_mcp.context import ToolContext
+from ptero_mcp.exchange import ExchangeUnavailableError, TokenExchange, TokenRefusedError
 from ptero_mcp.logging import configure_logging, get_logger
 from ptero_mcp.tools import register_all
 from ptero_mcp.urls import normalise_panel_origin
@@ -73,7 +75,9 @@ def build_asgi_app(settings: Settings) -> Starlette:
     # (1) layer our bearer auth across every route,
     # (2) chain the console hub's lifespan with FastMCP's own session-manager
     #     lifespan in the right order.
-    mcp_app = mcp.http_app(path="/mcp")
+    exchange = TokenExchange(settings.token_exchange_url) if settings.token_exchange_url else None
+    # A person's request stands alone: an MCP session would keep the key of its first request.
+    mcp_app = mcp.http_app(path="/mcp", stateless_http=exchange is not None)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: Starlette) -> AsyncIterator[None]:
@@ -86,7 +90,7 @@ def build_asgi_app(settings: Settings) -> Starlette:
                 version=__version__,
                 buffer_size=settings.console_buffer_size,
                 idle_ttl_s=settings.console_idle_ttl,
-                credentials_source="per_request_headers",
+                credentials_source="token_exchange" if exchange else "per_request_headers",
             )
             try:
                 yield
@@ -94,19 +98,45 @@ def build_asgi_app(settings: Settings) -> Starlette:
                 log.info("ptero_mcp_shutting_down")
                 await console_hub.shutdown()
                 await client.aclose()
+                if exchange is not None:
+                    await exchange.aclose()
 
-    expected_token = settings.mcp_auth_token.get_secret_value()
-    return Starlette(
-        routes=[Mount("/", app=mcp_app)],
-        middleware=[
-            Middleware(
-                _AuthMiddleware,
-                expected_token=expected_token,
-                allowed_panels=settings.allowed_panel_origins,
+    if exchange is not None:
+        gate = Middleware(_PersonMiddleware, exchange=exchange, panel_url=settings.exchange_panel)
+    else:
+        assert settings.mcp_auth_token is not None  # Settings requires one of the two
+        gate = Middleware(
+            _AuthMiddleware,
+            expected_token=settings.mcp_auth_token.get_secret_value(),
+            allowed_panels=settings.allowed_panel_origins,
+        )
+    return Starlette(routes=[Mount("/", app=mcp_app)], middleware=[gate], lifespan=lifespan)
+
+
+class _PersonMiddleware(BaseHTTPMiddleware):
+    """Acts with the panel key of the person whose token the request carries. Skipped on /healthz."""
+
+    def __init__(self, app: ASGIApp, exchange: TokenExchange, panel_url: str) -> None:
+        super().__init__(app)
+        self._exchange = exchange
+        self._panel_url = normalise_panel_origin(panel_url)
+
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        if request.url.path == "/healthz":
+            return await call_next(request)
+        token = bearer_token(request)
+        if token is None:
+            return unauthorized()
+        try:
+            key = await self._exchange.key_for(token)
+        except TokenRefusedError:
+            return unauthorized(
+                "The panel refused this sign-in, or has no account for this person."
             )
-        ],
-        lifespan=lifespan,
-    )
+        except ExchangeUnavailableError:
+            return _exchange_unavailable_response()
+        with use_credentials(self._panel_url, key):
+            return await call_next(request)
 
 
 class _AuthMiddleware(BaseHTTPMiddleware):
@@ -175,6 +205,17 @@ def _bad_panel_url_response() -> JSONResponse:
             "id": None,
         },
         status_code=400,
+    )
+
+
+def _exchange_unavailable_response() -> JSONResponse:
+    return JSONResponse(
+        {
+            "jsonrpc": "2.0",
+            "error": {"code": -32603, "message": "The panel did not answer the sign-in. Retry."},
+            "id": None,
+        },
+        status_code=503,
     )
 
 

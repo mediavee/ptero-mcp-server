@@ -24,6 +24,7 @@ from websockets.typing import Origin
 from ptero_mcp.client import (
     MissingCredentialsError,
     PterodactylClient,
+    PterodactylError,
     current_api_key,
     current_panel_url,
     use_credentials,
@@ -120,6 +121,10 @@ class SessionInfo:
     state: str | None
     buffered_lines: int
     last_access_ago_sec: int
+
+
+def _refused(exc: Exception) -> bool:
+    return isinstance(exc, PterodactylError) and exc.status in (401, 403, 404)
 
 
 def _compile_regex(pattern: str | None, label: str) -> re.Pattern[str] | None:
@@ -385,6 +390,9 @@ class ConsoleHub:
                         error_type=type(exc).__name__,
                     )
 
+                    if _refused(exc):
+                        await self._drop(session)
+
                 if session.closed:
                     return
 
@@ -502,6 +510,8 @@ class ConsoleHub:
                         server_id=session.server_id,
                         error=redact_url(str(exc)),
                     )
+                    if _refused(exc):
+                        await self._drop(session)
         except asyncio.CancelledError:
             raise
 
@@ -551,6 +561,17 @@ class ConsoleHub:
             log.error(
                 "token_refresh_failed", server_id=session.server_id, error=redact_url(str(exc))
             )
+            if _refused(exc):
+                await self._drop(session)
+
+    async def _drop(self, session: _Session) -> None:
+        """End a session whose key the panel refuses, pinned or not: it would retry forever."""
+        session.closed = True
+        key: SessionKey = (session.panel_url, session.api_key, session.server_id)
+        if self._sessions.get(key) is session:
+            del self._sessions[key]
+        if session.ws is not None:
+            await session.ws.close()
 
     def _fanout(self, session: _Session, entry: ConsoleLine) -> None:
         # Iterate over a snapshot so a listener that unsubscribes during fan-out
