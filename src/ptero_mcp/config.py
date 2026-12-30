@@ -38,7 +38,11 @@ class Settings(BaseSettings):
         description="Panel endpoint that exchanges a person's token for their API key (RFC 8693). "
         "Set, it replaces MCP_AUTH_TOKEN and the X-Pterodactyl-* headers.",
     )
-    read_only: bool = Field(False, description="Serve only the tools that change nothing.")
+    read_only: bool = Field(
+        False,
+        description="Serve only the tools that change nothing and give out no database "
+        "password or backup link.",
+    )
 
     @field_validator("mcp_auth_token", mode="after")
     @classmethod

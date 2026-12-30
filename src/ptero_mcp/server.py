@@ -52,7 +52,10 @@ def build_mcp(
         name="ptero-mcp",
         version=__version__,
         instructions=(
-            "Operate Pterodactyl-managed servers: power, console (live tail/wait/run), "
+            "Look at Pterodactyl-managed servers: state, console (live tail/wait), backups, "
+            "schedules, activity log. This connection changes nothing."
+            if settings.read_only
+            else "Operate Pterodactyl-managed servers: power, console (live tail/wait/run), "
             "backups, databases, schedules, activity log."
         ),
     )

@@ -241,6 +241,7 @@ class ConsoleHub:
         except TimeoutError:
             warning = f"timed out after {options.ready_timeout_ms}ms waiting for console ready"
 
+        await self._check_access(session)
         return self._snapshot(session, options, warning)
 
     async def run_command(
@@ -259,6 +260,7 @@ class ConsoleHub:
         capture = await self._capture_with_listener(
             session, options.wait_ms, expect_re, before_timer_start=send_command
         )
+        await self._check_access(session)
 
         return RunCommandResult(
             server_id=server_id,
@@ -286,6 +288,7 @@ class ConsoleHub:
             if expect_re is not None:
                 for ln in historical:
                     if expect_re.search(ln.line):
+                        await self._check_access(session)
                         return WaitResult(
                             server_id=server_id,
                             state=session.server_state,
@@ -295,6 +298,7 @@ class ConsoleHub:
                         )
 
         capture = await self._capture_with_listener(session, options.wait_ms, expect_re)
+        await self._check_access(session)
 
         lines = [*historical, *capture.lines]
         return WaitResult(
@@ -571,7 +575,20 @@ class ConsoleHub:
         if self._sessions.get(key) is session:
             del self._sessions[key]
         if session.ws is not None:
-            await session.ws.close()
+            with contextlib.suppress(Exception):
+                await session.ws.close()
+
+    async def _check_access(self, session: _Session) -> None:
+        """Ask the panel again before console lines reach a person: the socket outlives a
+        permission withdrawn meanwhile, until its next token refresh."""
+        if not self._settings.token_exchange_url:
+            return
+        try:
+            await self._client.get_websocket_credentials(session.server_id)
+        except PterodactylError as exc:
+            if _refused(exc):
+                await self._drop(session)
+            raise
 
     def _fanout(self, session: _Session, entry: ConsoleLine) -> None:
         # Iterate over a snapshot so a listener that unsubscribes during fan-out

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
 
@@ -23,14 +24,18 @@ class ExchangeUnavailableError(Exception):
 class TokenExchange:
     """Turns the bearer of a request into a panel API key; the panel checks the token."""
 
-    # Within this time the token is not checked again: a withdrawal at the panel is effective
-    # at once all the same, because the panel then refuses the key.
+    # At most this long, a token is not checked again. The panel still judges every call made
+    # with the key meanwhile.
     CACHE_S = 60.0
 
     def __init__(self, url: str, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self._url = url
         self._http = httpx.AsyncClient(
-            headers={"Accept": "application/json"}, timeout=15.0, transport=transport
+            headers={"Accept": "application/json"},
+            timeout=15.0,
+            transport=transport,
+            # One client serves everyone: a cookie the panel sets for one person stays unsent.
+            cookies=CookieJar(DefaultCookiePolicy(allowed_domains=[])),
         )
         self._keys: dict[bytes, tuple[str, float]] = {}
 
@@ -53,14 +58,17 @@ class TokenExchange:
                     "subject_token_type": "urn:ietf:params:oauth:token-type:id_token",
                 },
             )
-            # RFC 8693 answers a refused token with 400; 401 and 403 can come from a proxy.
-            if response.status_code in (400, 401, 403):
+            # RFC 8693 answers a refused token with 400; 401 and 403 can come from a proxy,
+            # and 404 from a panel where the sign-in is switched off.
+            if response.status_code in (400, 401, 403, 404):
                 raise TokenRefusedError
-            key = response.raise_for_status().json()["access_token"]
+            answer = response.raise_for_status().json()
+            key = answer["access_token"]
+            lifetime = min(self.CACHE_S, float(answer.get("expires_in", self.CACHE_S)))
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             log.error("token_exchange_failed", error_type=type(exc).__name__)
             raise ExchangeUnavailableError from exc
         if not isinstance(key, str) or not key:
             raise ExchangeUnavailableError
-        self._keys[digest] = (key, now + self.CACHE_S)
+        self._keys[digest] = (key, now + lifetime)
         return key

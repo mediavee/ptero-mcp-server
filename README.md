@@ -85,8 +85,10 @@ the subject token) and acts with the short-lived API key it gets back: the panel
 activity log names them. `MCP_AUTH_TOKEN` and the `X-Pterodactyl-*` headers do not apply, and the instance serves that panel only.
 
 - A refused token gets HTTP 401, a panel that does not answer gets 503. An accepted token is asked again after 60 seconds.
-- A console session closes as soon as the panel refuses its key, even when it was pinned.
-- `READ_ONLY=true` leaves out every tool that changes something, whatever the person may do on the panel.
+- Console lines are given only after asking the panel again whether the person may still open that console. A refusal closes the session,
+  even when it was pinned.
+- `READ_ONLY=true` leaves out every tool that changes something, whatever the person may do on the panel, and the two that give out the data
+  itself: `list_databases` (passwords) and `get_backup_download_url`.
 
 A stock Pterodactyl panel has no such endpoint: at Mediavee, a panel extension provides it.
 
@@ -150,7 +152,7 @@ Every tool result is a JSON object carrying `panel` (see `PANEL_LABEL`). A tool 
 | `MCP_AUTH_TOKEN` | this or `TOKEN_EXCHANGE_URL` | — | Bearer token required on every request. Empty or whitespace is refused at startup. Generate with `openssl rand -hex 32` |
 | `ALLOWED_PANELS` | no | any | Comma-separated panel origins the instance may call; another one gets 403. Unset, whoever holds the bearer can make the server send requests to any host |
 | `TOKEN_EXCHANGE_URL` | this or `MCP_AUTH_TOKEN` | — | Panel endpoint that exchanges a person's token for their API key; see [above](#people-signing-in-with-their-own-identity) |
-| `READ_ONLY` | no | `false` | Serve only the tools that change nothing |
+| `READ_ONLY` | no | `false` | Serve only the tools that change nothing, without `list_databases` and `get_backup_download_url` |
 | `HTTP_HOST` | no | `0.0.0.0` | Bind host |
 | `HTTP_PORT` | no | `3000` | Bind port |
 | `CONSOLE_BUFFER_SIZE` | no | `5000` | Rolling buffer size per session. Bump on chatty servers |

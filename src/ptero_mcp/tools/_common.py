@@ -93,8 +93,13 @@ WRITE: dict[str, Any] = {
 }
 
 
+# They change nothing, but hand out the data itself: database passwords, whole backups.
+GIVES_ACCESS = frozenset({"list_databases", "get_backup_download_url"})
+
+
 class ReadOnlyMiddleware(Middleware):
-    """Serves only the tools marked ``readOnlyHint``: the others are neither listed nor callable."""
+    """Serves only the tools marked ``readOnlyHint``, except ``GIVES_ACCESS``: the others are
+    neither listed nor callable."""
 
     async def on_list_tools(
         self,
@@ -116,4 +121,8 @@ class ReadOnlyMiddleware(Middleware):
 
 
 def _reads_only(tool: Tool) -> bool:
-    return tool.annotations is not None and tool.annotations.readOnlyHint is True
+    return (
+        tool.annotations is not None
+        and tool.annotations.readOnlyHint is True
+        and tool.name not in GIVES_ACCESS
+    )

@@ -119,6 +119,7 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
         ),
         annotations=READ_ONLY,
     )
+    @map_panel_errors
     async def tail_console(
         server_id: ServerId,
         limit: Annotated[
@@ -164,6 +165,7 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
         ),
         annotations=READ_ONLY,
     )
+    @map_panel_errors
     async def wait_console(
         server_id: ServerId,
         wait_ms: Annotated[

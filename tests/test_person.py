@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 from collections import deque
+from collections.abc import AsyncIterator
 from typing import Any, cast
 from urllib.parse import parse_qs
 
@@ -12,22 +15,26 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from pydantic import ValidationError
+from websockets.asyncio.server import ServerConnection, serve
 
 from ptero_mcp import server as server_module
 from ptero_mcp.client import (
     PterodactylClient,
     PterodactylError,
+    WebsocketCredentials,
     current_api_key,
     current_panel_url,
+    use_credentials,
 )
 from ptero_mcp.config import Settings
-from ptero_mcp.console_hub import ConsoleHub, _Session
+from ptero_mcp.console_hub import ConsoleHub, TailOptions, WaitOptions, _Session
 from ptero_mcp.exchange import ExchangeUnavailableError, TokenExchange, TokenRefusedError
 from tests.conftest import PANEL_URL
 
 pytestmark = pytest.mark.anyio
 
 URL = "https://panel.example/extensions/tailnet-login/token"
+WS_PATH = "/api/servers/00000000-0000-0000-0000-000000000000/ws"
 
 
 class _Panel:
@@ -74,6 +81,29 @@ async def test_a_withdrawn_person_is_refused_after_the_cache(
     panel.people.clear()
     with pytest.raises(TokenRefusedError):
         await exchange.key_for("token-casual")
+
+
+async def test_a_panel_without_the_sign_in_refuses() -> None:
+    exchange = TokenExchange(URL, httpx.MockTransport(lambda _: httpx.Response(404)))
+    with pytest.raises(TokenRefusedError):
+        await exchange.key_for("token-casual")
+
+
+async def test_a_key_is_kept_no_longer_than_it_lives_and_no_cookie_travels() -> None:
+    cookies: list[str | None] = []
+
+    def panel(request: httpx.Request) -> httpx.Response:
+        cookies.append(request.headers.get("cookie"))
+        return httpx.Response(
+            200,
+            json={"access_token": "key", "expires_in": 0},
+            headers={"Set-Cookie": "session=casual; Path=/"},
+        )
+
+    exchange = TokenExchange(URL, httpx.MockTransport(panel))
+    await exchange.key_for("token-casual")
+    await exchange.key_for("token-casual")
+    assert cookies == [None, None]
 
 
 async def test_a_panel_that_does_not_answer_is_not_a_refusal() -> None:
@@ -134,10 +164,23 @@ async def test_read_only_hides_and_refuses_the_tools_that_act() -> None:
         tools = await client.list_tools()
         assert "tail_console" in {t.name for t in tools}
         assert all(t.annotations and t.annotations.readOnlyHint for t in tools)
-        with pytest.raises(ToolError, match="read-only"):
-            await client.call_tool(
-                "power_action", {"server_id": "abcdefgh", "signal": "stop"}, raise_on_error=True
-            )
+        assert not {"list_databases", "get_backup_download_url"} & {t.name for t in tools}
+        assert "changes nothing" in (client.initialize_result.instructions or "")
+        for name, arguments in {
+            "power_action": {"signal": "stop"},
+            "list_databases": {},
+            "get_backup_download_url": {"backup_uuid": "0" * 8},
+        }.items():
+            with pytest.raises(ToolError, match="read-only"):
+                await client.call_tool(name, {"server_id": "abcdefgh", **arguments})
+
+
+async def test_without_read_only_every_tool_stays() -> None:
+    mcp, _, _ = server_module.build_mcp(Settings.model_validate({"mcp_auth_token": "t"}))
+    async with Client(mcp) as client:
+        names = {t.name for t in await client.list_tools()}
+        assert {"power_action", "list_databases", "get_backup_download_url"} <= names
+        assert "Operate" in (client.initialize_result.instructions or "")
 
 
 @pytest.mark.parametrize(
@@ -174,3 +217,98 @@ async def test_a_console_session_ends_when_the_panel_refuses_its_key(
     assert bool(hub._sessions) is kept
     assert runner.done() is not kept
     runner.cancel()
+
+
+class _LivePanel:
+    """Grants the console of a real local socket until ``status`` says otherwise."""
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        self.status = 200
+        self.calls = 0
+
+    async def get_websocket_credentials(self, server_id: str) -> WebsocketCredentials:
+        self.calls += 1
+        if self.status != 200:
+            raise PterodactylError("refused", self.status, None)
+        return WebsocketCredentials(token="t", socket=f"ws://127.0.0.1:{self.port}{WS_PATH}")
+
+
+@contextlib.asynccontextmanager
+async def _console(settings: Settings) -> AsyncIterator[tuple[ConsoleHub, _LivePanel, _Session]]:
+    async def wings(ws: ServerConnection) -> None:
+        async for raw in ws:
+            if json.loads(raw)["event"] == "auth":
+                await ws.send(json.dumps({"event": "auth success"}))
+                await ws.send(json.dumps({"event": "console output", "args": ["hello"]}))
+
+    async with serve(wings, "127.0.0.1", 0) as listening:
+        panel = _LivePanel(next(iter(listening.sockets)).getsockname()[1])
+        hub = ConsoleHub(settings, cast(PterodactylClient, panel))
+        with use_credentials(PANEL_URL, "k"):
+            assert [ln.line for ln in (await hub.tail("abcdefgh", TailOptions())).lines] == [
+                "hello"
+            ]
+            (session,) = hub._sessions.values()
+            session.pinned = True
+            yield hub, panel, session
+        await hub.shutdown()
+
+
+async def _ended(hub: ConsoleHub, session: _Session) -> None:
+    assert session.runner_task is not None
+    await asyncio.wait_for(asyncio.shield(session.runner_task), 2)
+    assert session.closed and session.ws is None and not hub._sessions
+
+
+@pytest.mark.parametrize("read", ["tail", "wait"])
+async def test_a_person_who_lost_the_console_reads_no_buffered_line(read: str) -> None:
+    async with _console(_settings()) as (hub, panel, session):
+        panel.status = 403
+        with pytest.raises(PterodactylError):
+            if read == "tail":
+                await hub.tail("abcdefgh", TailOptions())
+            else:
+                await hub.wait_for_output("abcdefgh", WaitOptions(expect="hello", since_ms=0))
+        await _ended(hub, session)
+
+
+async def test_a_panel_that_fails_the_check_gives_no_line_but_keeps_the_session() -> None:
+    async with _console(_settings()) as (hub, panel, _):
+        panel.status = 502
+        with pytest.raises(PterodactylError):
+            await hub.tail("abcdefgh", TailOptions())
+        assert hub._sessions
+        panel.status = 200
+        assert (await hub.tail("abcdefgh", TailOptions())).lines
+
+
+async def test_a_bot_reads_its_open_console_without_asking_the_panel_again() -> None:
+    async with _console(Settings.model_validate({"mcp_auth_token": "t"})) as (hub, panel, _):
+        await hub.tail("abcdefgh", TailOptions())
+        assert panel.calls == 1
+
+
+@pytest.mark.parametrize("path", ["periodic", "expiring"])
+async def test_a_refused_refresh_closes_the_live_socket(
+    path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if path == "periodic":
+        monkeypatch.setattr(ConsoleHub, "TOKEN_REFRESH_INTERVAL_S", 0.2)
+    async with _console(_settings()) as (hub, panel, session):
+        panel.status = 403
+        if path == "expiring":
+            hub._handle_message(session, json.dumps({"event": "token expiring"}))
+        await _ended(hub, session)
+
+
+async def test_a_socket_that_fails_to_close_still_ends_the_session() -> None:
+    class Broken:
+        async def close(self) -> None:
+            raise OSError("gone")
+
+    hub = ConsoleHub(_settings(), cast(PterodactylClient, None))
+    session = _Session("abcdefgh", PANEL_URL, "k", deque(maxlen=10), ws=cast(Any, Broken()))
+    hub._sessions[(PANEL_URL, "k", "abcdefgh")] = session
+    await hub._drop(session)
+    assert session.closed and not hub._sessions
