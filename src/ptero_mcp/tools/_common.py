@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from functools import wraps
 from typing import Any
 
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import Tool, ToolResult
+from mcp import types as mt
 
 from ptero_mcp.client import PterodactylError
 from ptero_mcp.logging import get_logger
@@ -88,3 +91,38 @@ WRITE: dict[str, Any] = {
     "idempotentHint": False,
     "openWorldHint": True,
 }
+
+
+# They change nothing, but hand out the data itself: database passwords, whole backups.
+GIVES_ACCESS = frozenset({"list_databases", "get_backup_download_url"})
+
+
+class ReadOnlyMiddleware(Middleware):
+    """Serves only the tools marked ``readOnlyHint``, except ``GIVES_ACCESS``: the others are
+    neither listed nor callable."""
+
+    async def on_list_tools(
+        self,
+        context: MiddlewareContext[mt.ListToolsRequest],
+        call_next: CallNext[mt.ListToolsRequest, Sequence[Tool]],
+    ) -> Sequence[Tool]:
+        return [tool for tool in await call_next(context) if _reads_only(tool)]
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[mt.CallToolRequestParams],
+        call_next: CallNext[mt.CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        assert context.fastmcp_context is not None
+        tool = await context.fastmcp_context.fastmcp.get_tool(context.message.name)
+        if tool is None or not _reads_only(tool):
+            raise ToolError("This server is read-only.")
+        return await call_next(context)
+
+
+def _reads_only(tool: Tool) -> bool:
+    return (
+        tool.annotations is not None
+        and tool.annotations.readOnlyHint is True
+        and tool.name not in GIVES_ACCESS
+    )

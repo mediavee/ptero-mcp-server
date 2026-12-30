@@ -12,7 +12,24 @@ from ptero_mcp.ids import SERVER_ID_PATTERN, ServerId
 from ptero_mcp.tools._common import READ_ONLY, map_panel_errors
 
 
+def _without_startup(answer: Any) -> Any:
+    """Drop what the panel adds to every server and can hold secrets: the startup command, with its
+    variables filled in, and the variables themselves. Takes one server or a page of them."""
+    if not isinstance(answer, dict):
+        return answer
+    if isinstance(answer.get("data"), list):
+        return {**answer, "data": [_without_startup(server) for server in answer["data"]]}
+    if not isinstance(answer.get("attributes"), dict):
+        return answer
+    attributes = {k: v for k, v in answer["attributes"].items() if k != "invocation"}
+    if isinstance(relationships := attributes.get("relationships"), dict):
+        attributes["relationships"] = {k: v for k, v in relationships.items() if k != "variables"}
+    return {**answer, "attributes": attributes}
+
+
 def register(mcp: FastMCP, ctx: ToolContext) -> None:
+    read_only = ctx.settings.read_only
+
     @mcp.tool(
         name="list_servers",
         description=(
@@ -27,12 +44,15 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
             int | None, Field(description="Items per page (max 100)", ge=1, le=100)
         ] = None,
     ) -> Any:
-        return await ctx.client.list_servers(page=page, per_page=per_page)
+        listed = await ctx.client.list_servers(page=page, per_page=per_page)
+        return _without_startup(listed) if read_only else listed
 
     @mcp.tool(
         name="get_server",
         description=(
-            "Get full server details: limits, feature limits, startup, docker image, status."
+            "Get server details: limits, feature limits, docker image, status."
+            if read_only
+            else "Get full server details: limits, feature limits, startup, docker image, status."
         ),
         annotations=READ_ONLY,
     )
@@ -48,7 +68,8 @@ def register(mcp: FastMCP, ctx: ToolContext) -> None:
             ),
         ],
     ) -> Any:
-        return await ctx.client.get_server(server_id)
+        server = await ctx.client.get_server(server_id)
+        return _without_startup(server) if read_only else server
 
     @mcp.tool(
         name="get_resources",

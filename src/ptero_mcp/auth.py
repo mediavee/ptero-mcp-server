@@ -28,7 +28,7 @@ def bearer_auth(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         if not _check(request, expected):
-            return _unauthorized()
+            return unauthorized()
         return await call_next(request)
 
     return guard
@@ -47,30 +47,37 @@ def require_bearer(
 
     def guard(request: Request) -> Response | None:
         if not _check(request, expected):
-            return _unauthorized()
+            return unauthorized()
         return None
 
     return guard
 
 
-def _check(request: Request, expected: bytes) -> bool:
+def bearer_token(request: Request) -> str | None:
     header = request.headers.get("authorization")
     if not header or not header.lower().startswith("bearer "):
+        return None
+    return header[7:].strip() or None
+
+
+def _check(request: Request, expected: bytes) -> bool:
+    token = bearer_token(request)
+    if token is None:
         return False
-    provided = header[7:].strip().encode("utf-8")
+    provided = token.encode("utf-8")
     if len(provided) != len(expected):
         return False
     return hmac.compare_digest(provided, expected)
 
 
-def _unauthorized() -> JSONResponse:
+def unauthorized(message: str = "Unauthorized") -> JSONResponse:
     # RFC 6750: declare the expected auth scheme explicitly so MCP clients
     # (notably Claude Code) don't fall back to OAuth 2.1 discovery on a bare
     # 401 and expose a virtual ``authenticate`` tool to the LLM.
     return JSONResponse(
         {
             "jsonrpc": "2.0",
-            "error": {"code": -32001, "message": "Unauthorized"},
+            "error": {"code": -32001, "message": message},
             "id": None,
         },
         status_code=401,

@@ -24,6 +24,7 @@ from websockets.typing import Origin
 from ptero_mcp.client import (
     MissingCredentialsError,
     PterodactylClient,
+    PterodactylError,
     current_api_key,
     current_panel_url,
     use_credentials,
@@ -120,6 +121,10 @@ class SessionInfo:
     state: str | None
     buffered_lines: int
     last_access_ago_sec: int
+
+
+def _refused(exc: Exception) -> bool:
+    return isinstance(exc, PterodactylError) and exc.status in (401, 403, 404)
 
 
 def _compile_regex(pattern: str | None, label: str) -> re.Pattern[str] | None:
@@ -236,6 +241,7 @@ class ConsoleHub:
         except TimeoutError:
             warning = f"timed out after {options.ready_timeout_ms}ms waiting for console ready"
 
+        await self._check_access(session)
         return self._snapshot(session, options, warning)
 
     async def run_command(
@@ -254,6 +260,7 @@ class ConsoleHub:
         capture = await self._capture_with_listener(
             session, options.wait_ms, expect_re, before_timer_start=send_command
         )
+        await self._check_access(session)
 
         return RunCommandResult(
             server_id=server_id,
@@ -281,6 +288,7 @@ class ConsoleHub:
             if expect_re is not None:
                 for ln in historical:
                     if expect_re.search(ln.line):
+                        await self._check_access(session)
                         return WaitResult(
                             server_id=server_id,
                             state=session.server_state,
@@ -290,6 +298,7 @@ class ConsoleHub:
                         )
 
         capture = await self._capture_with_listener(session, options.wait_ms, expect_re)
+        await self._check_access(session)
 
         lines = [*historical, *capture.lines]
         return WaitResult(
@@ -384,6 +393,9 @@ class ConsoleHub:
                         error=redact_url(str(exc)),
                         error_type=type(exc).__name__,
                     )
+
+                    if _refused(exc):
+                        await self._drop(session)
 
                 if session.closed:
                     return
@@ -502,6 +514,8 @@ class ConsoleHub:
                         server_id=session.server_id,
                         error=redact_url(str(exc)),
                     )
+                    if _refused(exc):
+                        await self._drop(session)
         except asyncio.CancelledError:
             raise
 
@@ -551,6 +565,30 @@ class ConsoleHub:
             log.error(
                 "token_refresh_failed", server_id=session.server_id, error=redact_url(str(exc))
             )
+            if _refused(exc):
+                await self._drop(session)
+
+    async def _drop(self, session: _Session) -> None:
+        """End a session whose key the panel refuses, pinned or not: it would retry forever."""
+        session.closed = True
+        key: SessionKey = (session.panel_url, session.api_key, session.server_id)
+        if self._sessions.get(key) is session:
+            del self._sessions[key]
+        if session.ws is not None:
+            with contextlib.suppress(Exception):
+                await session.ws.close()
+
+    async def _check_access(self, session: _Session) -> None:
+        """Ask the panel again before console lines reach a person: the socket outlives a
+        permission withdrawn meanwhile, until its next token refresh."""
+        if not self._settings.token_exchange_url:
+            return
+        try:
+            await self._client.get_websocket_credentials(session.server_id)
+        except PterodactylError as exc:
+            if _refused(exc):
+                await self._drop(session)
+            raise
 
     def _fanout(self, session: _Session, entry: ConsoleLine) -> None:
         # Iterate over a snapshot so a listener that unsubscribes during fan-out
